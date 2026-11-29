@@ -7,3 +7,7 @@ __pycache__/
 /hrt_event/qxd_*.csv
 /hrt_event/news_price_full.csv
 /hrt_event/strategy3_predictions.csv
+/hrt_event/ins_*.parquet
+/hrt_event/oos_*.parquet
+/hrt_event/sessions.py
+/hrt_event/strategy1.py
