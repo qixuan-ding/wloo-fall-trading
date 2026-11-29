@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.py[cod]
+.ipynb_checkpoints/
+.DS_Store
+
+/hrt_event/qxd_*.csv
+/hrt_event/news_price_full.csv
+/hrt_event/strategy3_predictions.csv
