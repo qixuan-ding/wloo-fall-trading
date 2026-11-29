@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Vault · Reveal calculator</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f4ee;color:#183633;font:16px/1.5 "Inter",system-ui,sans-serif}main{max-width:780px;margin:5vh auto;padding:20px}h1{font:600 clamp(30px,6vw,44px) Georgia,serif;margin:0 0 20px}.prices{display:grid;grid-template-columns:repeat(3,1fr);gap:2px;background:#48736b;border-radius:12px;overflow:hidden}.price{background:#173f39;color:#fff;padding:clamp(10px,3vw,22px)}.price b{display:block;font-size:clamp(23px,5vw,40px);font-variant-numeric:tabular-nums}.price span{font-size:13px;letter-spacing:.1em;color:#c6dfd1}form{margin:18px 0;background:white;padding:20px;border:1px solid #d1d9cf;border-radius:12px}.fields,.actions{display:flex;gap:12px;flex-wrap:wrap}.fields label{flex:1;min-width:115px;font-size:14px;font-weight:600}input,select,button{font:inherit;border:1px solid #a5b7af;border-radius:6px;padding:10px;background:white;color:inherit}input,select{display:block;width:100%;margin-top:4px}.actions{align-items:center;margin-top:16px}button{cursor:pointer}button:disabled{opacity:.45;cursor:default}.apply{background:#176250;color:white;font-weight:650}#links{margin-top:12px}[hidden]{display:none!important}#message{min-height:1.5em}summary{cursor:pointer}ol{padding-left:24px}small{color:#4a635a}
+article{background:white;padding:12px 16px;margin:10px 0;border:1px solid #d1d9cf;border-radius:8px}article p{margin:4px 0 10px}#guidePanel{margin:18px 0}#guidePanel select{width:auto}
+.price .risk{display:block;color:#d9eee4;font-size:14px}</style>
+<main><h1>Vault reveal calculator</h1>
+<div class="prices" aria-live="polite"><div class="price"><span>VAULT</span><b id="vault">165.00</b><small class="risk" id="vaultRisk"></small></div><div class="price"><span>PUB</span><b id="pub">110.00</b><small class="risk" id="pubRisk"></small></div><div class="price"><span>G5</span><b id="g5">15.00</b><small class="risk" id="g5Risk"></small></div></div>
+<form id="form"><div class="fields">
+<label>Chip ID<input id="chip" type="number" min="1" max="30" step="1" required autofocus></label>
+<label>Reveal type<select id="type"><option>Partial</option><option>True</option><option>Combination</option></select></label>
+<label>Displayed value<input id="value" type="number" min="1" max="10" step="1" required></label></div>
+<div class="fields" id="links" hidden><label>First linked chip ID<input id="first" type="number" min="1" max="30"></label><label>Second linked chip ID<input id="second" type="number" min="1" max="30"></label></div>
+<div class="actions"><button class="apply">Apply reveal ↵</button></div></form>
+<div id="message" role="status"></div><div class="actions"><button id="undo">Undo last reveal</button><button id="reset">Start fresh round</button></div><br>
+<section id="guidePanel"><label>Position guide<select id="role"><option>Maker</option><option>Taker</option></select></label><p id="roleHint"></p><div id="bookGuide"></div><small>Optional inputs. Positive position = long, negative = short. Check outstanding orders against your limit before trading.</small></section>
+<details><summary>Reveals and calculation notes</summary><ol id="log"></ol><small>True replaces the earlier estimate for that chip. A combination updates the two linked chips. Partial estimates assume uniform independent false displays. Combination estimates assume halves round up and jointly score the linked values. The ± figure is one standard deviation of the contract’s settlement given the entered reveals. It measures remaining uncertainty per contract. Maker spread limits use the exchange’s true-value-only rule.</small></details></main>
+<script>
+'use strict';
+const byId=id=>document.getElementById(id);
+const values=Array.from({length:10},(_,i)=>i+1);
+function normalize(weights){
+ const total=weights.reduce((a,b)=>a+b,0);
+ if(!total)throw Error('These reveals conflict. Check the displayed value and linked IDs.');
+ return weights.map(w=>w/total);
+}
+function calculate(events){
+ const chips=Array.from({length:30},()=>({})),edges=[];
+ for(const e of events)chips[e.id-1][e.kind==='True'?'truth':'clue']=e;
+ const priors=chips.map(({truth,clue})=>{
+  if(clue?.kind==='Combination')edges.push({a:clue.first-1,b:clue.second-1,x:clue.x});
+  return normalize(values.map(t=>{
+   if(truth)return Number(t===truth.x);
+   if(clue?.kind!=='Partial')return 1;
+   const possible=Math.min(10,t+2)-Math.max(1,t-2)+1;
+   return .5*Number(t===clue.x)+.25*Number(Math.abs(t-clue.x)<=2)/possible+.015;
+  }));
+ });
+ // Combine independent components only after scoring each linked group jointly.
+ const adjacent=chips.map(()=>[]);
+ for(const {a,b,x} of edges){
+  adjacent[a].push({id:b,x});adjacent[b].push({id:a,x});
+ }
+ const means=[0,0,0],variances=[0,0,0],visited=new Set();
+ for(let root=0;root<chips.length;root++){
+  if(visited.has(root))continue;
+  const order=[root];visited.add(root);
+  for(const id of order){
+   for(const edge of adjacent[id])if(!visited.has(edge.id)){
+    order.push(edge.id);visited.add(edge.id);
+   }
+  }
+  const index=new Map(order.map((id,i)=>[id,i]));
+  const priorLinks=order.map((id,i)=>adjacent[id].filter(e=>index.get(e.id)<i));
+  const frontier=order.map((_,i)=>order.slice(0,i).filter(id=>adjacent[id].some(e=>index.get(e.id)>=i)));
+  const memo=order.map(()=>new Map()),assignment=[];
+  // Each result holds likelihood, three weighted sums and three weighted squares.
+  function moments(i){
+   if(i===order.length)return [1,0,0,0,0,0,0];
+   const key=frontier[i].map(id=>assignment[id]).join(',');
+   if(memo[i].has(key))return memo[i].get(key);
+   const id=order[i],out=[0,0,0,0,0,0,0];
+   for(const value of values){
+    const weight=priors[id][value-1];
+    if(!weight||priorLinks[i].some(e=>Math.round((assignment[e.id]+value)/2)!==e.x))continue;
+    assignment[id]=value;
+    const tail=moments(i+1),contribution=[value,id<20?value:0,Number(value>5)];
+    out[0]+=weight*tail[0];
+    for(let k=0;k<3;k++){
+     const c=contribution[k];
+     out[1+k]+=weight*(tail[1+k]+c*tail[0]);
+     out[4+k]+=weight*(tail[4+k]+2*c*tail[1+k]+c*c*tail[0]);
+    }
+   }
+   memo[i].set(key,out);return out;
+  }
+  const m=moments(0);
+  if(!m[0])throw Error('Conflicting reveals. Check the values and linked IDs.');
+  for(let k=0;k<3;k++){
+   const mean=m[1+k]/m[0];
+   means[k]+=mean;variances[k]+=Math.max(0,m[4+k]/m[0]-mean*mean);
+  }
+ }
+ return {means,sd:variances.map(Math.sqrt)};
+}
+const key='wqc-vault-reveals-v1';let events=[];
+try{const saved=JSON.parse(localStorage.getItem(key));if(Array.isArray(saved)){calculate(saved);events=saved}}catch{}
+const contracts=[
+ {name:'VAULT',tick:.25,min:30,max:300},
+ {name:'PUB',tick:.25,min:20,max:200},
+ {name:'G5',tick:.10,min:0,max:30}
+];
+function makerAdvice(book,fair,net){
+ const lean=net>0?'Favor sells to trim your long.':net<0?'Favor buys to cover your short.':'Aim near flat.';
+ return lean+' Quote both sides around '+fair.toFixed(2)+'.';
+}
+function takerAdvice(book,fair,bid,ask,net,risk){
+ if(bid===null&&ask===null)return 'Buy below '+fair.toFixed(2)+' or short above it when the edge covers your uncertainty.';
+ if(bid!==null&&ask!==null&&bid>ask)return 'Check the quotes: best bid exceeds best ask.';
+ const buys=ask===null?-Infinity:fair-ask;
+ const sells=bid===null?-Infinity:bid-fair;
+ if(Math.max(buys,sells)<1e-8)return 'Pass. No positive edge at these quotes.';
+ const buy=buys>=sells,edge=buy?buys:sells;
+ if((buy&&net>=300)||(!buy&&net<=-300))return 'Pass on this side: at the position limit.';
+ const order=buy?'Buy IOC at '+ask.toFixed(2):'Sell IOC at '+bid.toFixed(2);
+ const direction=buy?(net<0?'Cover short first.':'Lean long.'):(net>0?'Trim long first.':'Lean short.');
+ const scale=risk>1e-7?(edge/risk).toFixed(2)+' settlement SD':'settlement known';
+ return order+' · estimated edge '+edge.toFixed(2)+'/contract ('+scale+'). '+direction;
+}
+function inputValue(id){
+ const el=byId(id);
+ if(!el.validity.valid)throw Error('Check the highlighted number, tick or position limit.');
+ return el.value===''?null:Number(el.value);
+}
+function updateGuide({means:totals,sd}=calculate(events)){
+ const maker=byId('role').value==='Maker';
+ byId('roleHint').textContent=maker?'Aim near zero in each contract. Maintain a qualifying bid and offer of at least 10 each within the exchange’s maximum spread. Shift both quotes down when long or up when short. Limit ±500 per contract.':'Compare fair value with the executable ask to buy or bid to sell. Use immediate-or-cancel (IOC) orders. Size down when chips are uncertain. Limit ±300 per contract.';
+ document.querySelectorAll('.marketQuote').forEach(el=>el.hidden=maker);
+ contracts.forEach((book,i)=>{
+  const pos=byId('pos'+i);
+  pos.min=maker?-500:-300;pos.max=maker?500:300;
+  try{
+   const net=inputValue('pos'+i)??0;
+   byId('guide'+i).textContent=maker?makerAdvice(book,totals[i],net):takerAdvice(book,totals[i],inputValue('bid'+i),inputValue('ask'+i),net,sd[i]);
+  }catch(err){byId('guide'+i).textContent=err.message}
+ });
+}
+function setupGuide(){
+ const box=byId('bookGuide');
+ contracts.forEach((b,i)=>{
+  const quote=(side,title)=>'<label class="marketQuote">'+title+'<input type="number" id="'+side+i+'" min="'+b.min+'" max="'+b.max+'" step="'+b.tick+'" placeholder="Optional"></label>';
+  box.insertAdjacentHTML('beforeend','<article><strong>'+b.name+'</strong><p id="guide'+i+'"></p><div class="fields">'+quote('bid','Best bid')+quote('ask','Best ask')+'<label>Net position<input type="number" step="1" id="pos'+i+'" placeholder="0"></label></div></article>');
+ });
+ byId('role').onchange=()=>updateGuide();box.oninput=()=>updateGuide();
+}
+
+function draw(note){
+ const totals=calculate(events);
+ updateGuide(totals);
+ ['vault','pub','g5'].forEach((id,i)=>{
+  byId(id).textContent=totals.means[i].toFixed(2);
+  byId(id+'Risk').textContent='± '+totals.sd[i].toFixed(2)+' (1 SD)';
+ });
+ byId('undo').disabled=!events.length;
+ byId('log').replaceChildren(...events.map(e=>{const li=document.createElement('li');li.textContent=describe(e);return li}));
+ byId('message').textContent=note??(events.length?describe(events.at(-1)):'Enter the first reveal.');
+}
+function describe(e){return 'Chip '+e.id+' · '+e.kind+' '+e.x+(e.kind==='Combination'?' · linked chips '+e.first+' and '+e.second:'')}
+function persist(note){try{localStorage.setItem(key,JSON.stringify(events))}catch{note+=' · Browser storage unavailable.'}draw(note)}
+function linkFields(){const show=byId('type').value==='Combination';byId('links').hidden=!show;for(const id of ['first','second']){byId(id).disabled=!show;byId(id).required=show}}
+byId('type').onchange=linkFields;
+byId('form').onsubmit=e=>{
+ e.preventDefault();const item={id:+byId('chip').value,kind:byId('type').value,x:+byId('value').value};
+ if(item.kind==='Combination'){
+  item.first=+byId('first').value;item.second=+byId('second').value;
+  if(new Set([item.id,item.first,item.second]).size!==3){byId('message').textContent='Use three different chip IDs.';return}
+ }
+ try{calculate([...events,item])}catch(err){byId('message').textContent=err.message;return}
+ events.push(item);persist(describe(item)+' applied.');for(const id of ['chip','value','first','second'])byId(id).value='';byId('chip').focus();
+};
+byId('undo').onclick=()=>{events.pop();persist('Last reveal removed.')};
+byId('reset').onclick=()=>{if(events.length&&!confirm('Clear the reveals for this round?'))return;events=[];byId('bookGuide').querySelectorAll('input').forEach(el=>el.value='');byId('form').reset();linkFields();persist('Ready for the first reveal.');byId('chip').focus()};
+setupGuide();linkFields();draw();
+</script></html>
